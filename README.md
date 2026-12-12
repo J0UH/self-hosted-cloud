@@ -2,9 +2,11 @@
 
 # Self-hosted cloud (Flintcell, working name)
 
-A European, self-hosted alternative to Cloudflare Workers that I run most of my own stack on. It brings Workers, Durable Objects with embedded SQLite, D1, KV, R2, Queues, Workflows, crons and dynamic functions onto ordinary Linux servers you own, with predictable costs and full control over the data.
+I run most of my own software on a cloud platform I built around a fork of [Deno's celld](https://github.com/denoland/celld) (Apache-2.0). Dozens of applications, databases, scheduled jobs and background tasks fit comfortably on one inexpensive European Linux server.
 
-*Implementation stays private ([about these pages](https://github.com/J0UH/J0UH/blob/main/ABOUT.md)). The runtime started from a fork of [Deno's celld](https://github.com/denoland/celld) (Apache-2.0); since then I took it apart, reworked the engine around real multi-app operations and wrote the entire control plane and host layer from scratch in Rust.*
+I wanted the programming model of Cloudflare Workers and Durable Objects, with the freedom to choose the machines, control the data and know what I'd spend every month.
+
+*Implementation stays private ([about these pages](https://github.com/J0UH/J0UH/blob/main/ABOUT.md)). Since forking celld, I took the runtime apart, reworked how it runs and isolates multiple applications, and wrote the entire control plane and host layer from scratch in Rust.*
 
 ## Why I built it
 
@@ -47,7 +49,7 @@ accDescr: Requests enter through Caddy reverse proxy with Unix-socket hot reload
 
 - **V8 isolates and dynamic functions**: Workers run in shared V8 isolate pools, and on-demand dynamic functions execute inside isolated Worker loaders with strict CPU, subrequest and heap limits. A runaway loop or uncaught error stays contained inside its isolate without affecting anything else on the host.
 - **Per-cell embedded SQLite**: every Durable Object, D1 database, Queue and Workflow gets its own embedded SQLite database (`rusqlite` with `sqlite-vec`). Cells hibernate when idle and wake automatically on the next request.
-- **Continuous replication to object storage**: SQLite page changes stream out as SIMD-checksummed, LZ4-compressed LTX frames to local NVMe and S3-compatible storage, with compacted tiering and clean retention so storage stays bounded over time.
+- **Continuous replication**: SQLite page changes stream out as SIMD-checksummed, LZ4-compressed LTX frames to local NVMe and S3-compatible storage, with compacted tiering and bounded retention so storage stays under control over time.
 - **Allocator and cgroup discipline**: built with `tikv-jemallocator` background purging and live allocator telemetry so freed memory actually returns to the OS instead of staying pinned against Linux cgroup limits.
 - **Three ways to run workloads on one box**:
   1. **Dynamic functions** for lightweight HTTP handlers, webhooks and agent-written glue code, with optional SQLite facets for stateful functions and zero idle overhead when evicted.
@@ -64,21 +66,21 @@ Everything above the engine is written from scratch in Rust (three-crate workspa
 
 ## How light and cheap it runs
 
-The big payoff of combining Rust, V8 isolates and hibernating SQLite cells is density. Instead of paying for a separate container, managed database and queue service for every small app, everything shares one tight runtime:
+The big payoff of combining Rust, V8 isolates and hibernating SQLite cells is density. Instead of paying for a separate container, managed database and queue service for every small app, everything shares one tight runtime.
 
-- **Idle cells cost nothing in RAM**: hibernated Durable Object cells sit at **0 MB** in memory. Active cells take around **0.35 MB** each, meaning thousands of active SQLite cells fit inside a couple of gigabytes.
-- **Tiny per-app footprint**: a dedicated idle app takes roughly **15 MB** of private memory (Linux shares the binary text pages automatically). Packing apps into a shared cordon reduces that base even further, and dynamic functions take under **4 MB** while live and **0 MB** once evicted.
-- **Featherweight host daemons**: the rewritten Rust host services (status metrics, operator proxies, write door and MCP server) sit in the **4 to 24 MB** range each.
-- **Sub-millisecond hot paths**: warm stateless Workers answer in under a millisecond (tens of thousands of requests per second on a single modest Linux box) and warm SQLite cells respond in around **1 ms**.
-- **Fast on ordinary European VPS hardware**: moving from encrypted desktop SSDs to plain `ext4` NVMe on standard European servers brought durable `fsync` writes down to **under 1 ms**.
+In my capacity tests, a simple active cell used about 350 KB of memory. When it went idle, the runtime could evict it and load it again on demand. That's how I can afford to give small applications their own persistent state without keeping a separate database server running for each one.
 
-In practice, dozens of real applications, databases, scheduled jobs, workflows and serverless functions run comfortably on one inexpensive European Linux server, with zero per-request surprise bills.
+- **Small per-app footprint**: a dedicated idle app takes roughly 15 MB of private memory (Linux shares the binary text pages automatically). Packing apps into a shared cordon reduces that base further, and dynamic functions take under 4 MB while live and 0 MB once evicted.
+- **Lightweight Rust host services**: the status daemon, operator proxies, write door and MCP server each sit in the 4 to 24 MB range.
+- **Fast hot paths**: warm stateless Workers answer in under a millisecond on a modest Linux host, and warm SQLite cells respond in around 1 ms. Plain `ext4` NVMe on standard European VPS hardware keeps durable `fsync` writes under 1 ms.
+
+In practice, dozens of real applications, databases, scheduled jobs, workflows and serverless functions run comfortably on one inexpensive European Linux server, with no per-request surprise bills.
 
 ## Built to survive hard failures
 
-Durability is the whole point of putting application state inside the runtime. Because every acknowledged write is backed by replicated LTX frames in object storage rather than relying on local disk alone, losing a node does not mean losing data.
+Every committed SQLite change is captured for replication. On a single node, writes wait for durable storage in the bucket. With multiple nodes, another machine can persist the change first, allowing the application to continue while the upload completes.
 
-We regularly stress the platform under load by killing active HA nodes with `SIGKILL`, wiping their local working directories, restarting the object store and pushing rolling deploys mid-traffic while verifying every write against an independent client ledger. Nodes recover cleanly from object storage with zero lost, duplicated or corrupted writes, and isolated apps keep serving through neighboring restarts and faults.
+I've tested recovery by taking running nodes offline, removing their local data and bringing them back under load. In those tests, the applications recovered with every acknowledged write intact, and isolated apps kept serving through neighboring restarts and faults.
 
 ## Related work
 
